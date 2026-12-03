@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Family Alarms</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 560px; margin: 0 auto; padding: 16px; background: #111; color: #eee; }
+  input, select, button { font-size: 16px; padding: 8px; margin: 4px 0; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button { cursor: pointer; background: #2d5bd7; border: none; }
+  button.danger { background: #c62828; }
+  section { background: #1c1c1c; padding: 12px; border-radius: 10px; margin: 12px 0; }
+  li { margin: 6px 0; }
+  .days label { margin-right: 6px; }
+  .ringing { color: #ff5252; font-weight: bold; }
+  #armed { color: #66bb6a; }
+  #ring { display: none; position: fixed; inset: 0; z-index: 9; flex-direction: column; align-items: center; justify-content: center;
+          animation: flash .25s steps(1) infinite; text-align: center; padding: 20px; }
+  #ring h1 { font-size: 48px; margin: 0 0 20px; }
+  @keyframes flash { 0% { background: #f00; color: #fff; } 50% { background: #fff; color: #f00; } }
+  @media (prefers-reduced-motion: reduce) { #ring { animation: none; background: #f00; } }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+
+<div id="login">
+  <h2>Family Alarms</h2>
+  <label>Family password <input id="loginPw" type="password" autocomplete="current-password"></label>
+  <button onclick="login()">Log in</button>
+  <p id="loginErr" class="ringing"></p>
+</div>
+
+<div id="app" class="hidden">
+  <section>
+    <label>This device belongs to <select id="me" onchange="localStorage.me = this.value"></select></label><br>
+    <button onclick="arm()">Arm this device</button> <span id="armed"></span>
+    <p><small>Arm once after opening. Keep this page open, the phone plugged in and the volume up.</small></p>
+  </section>
+
+  <section>
+    <h3>Set an alarm</h3>
+    <label>For <select id="for"></select></label>
+    <label>at <input id="time" type="time"></label><br>
+    <input id="label" placeholder="Label (optional)" maxlength="60">
+    <div class="days" id="days"></div>
+    <small>No days ticked = rings once.</small><br>
+    <button onclick="addAlarm()">Add alarm</button>
+  </section>
+
+  <section>
+    <h3>Alarms</h3>
+    <ul id="alarms"></ul>
+  </section>
+
+  <section>
+    <h3>Family</h3>
+    <ul id="members"></ul>
+    <input id="newMember" placeholder="Name"> <button onclick="member(newMember.value)">Add person</button>
+  </section>
+</div>
+
+<div id="ring" role="alertdialog" aria-labelledby="ringTitle">
+  <h1 id="ringTitle">WAKE UP</h1>
+  <p id="ringLabel"></p>
+  <label>Password to stop <input id="ringPw" type="password" autocomplete="off"></label>
+  <button class="danger" onclick="stopMine()">STOP</button>
+  <p id="ringErr"></p>
+</div>
+
+<script>
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const $ = (id) => document.getElementById(id);
+let state = { members: [], alarms: [] }, audio = null, ringingId = null;
+
+days.innerHTML = DAYS.map((d, i) => `<label><input type="checkbox" value="${i}">${d}</label>`).join('');
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'x-token': localStorage.token || '' }, body: body && JSON.stringify(body) });
+  const j = await r.json();
+  if (r.status === 401 && path !== '/api/dismiss' && path !== '/api/login') { delete localStorage.token; show(); }
+  if (!r.ok) throw new Error(j.error);
+  return j;
+}
+
+async function login() {
+  try { localStorage.token = (await api('/api/login', { password: loginPw.value })).token; loginPw.value = ''; show(); }
+  catch (e) { loginErr.textContent = e.message; }
+}
+
+function show() {
+  const ok = !!localStorage.token;
+  $('login').classList.toggle('hidden', ok);
+  $('app').classList.toggle('hidden', !ok);
+  if (ok) poll();
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+
+function render() {
+  const opts = state.members.map((m) => `<option>${esc(m)}</option>`).join('');
+  if (opts !== render.opts) for (const sel of [me, $('for')]) { render.opts = opts; const v = sel === me ? localStorage.me : sel.value; sel.innerHTML = opts; if (v) sel.value = v; }
+  if (!state.members.includes(localStorage.me) && me.value) localStorage.me = me.value;
+  members.innerHTML = state.members.map((m) => `<li>${esc(m)} <button class="danger" data-m="${esc(m)}" onclick="if(confirm('Remove this person and their alarms?')) member(this.dataset.m, true)">Remove</button></li>`).join('');
+  alarms.innerHTML = state.alarms.map((a) => `<li class="${a.ringing ? 'ringing' : ''}">
+    <b>${esc(a.member)}</b> ${a.time} ${a.days.length ? a.days.map((d) => DAYS[d]).join(' ') : '(once)'} ${esc(a.label)}
+    ${a.ringing ? '🔔 RINGING' : a.enabled ? '' : '(done)'}
+    ${a.ringing ? `<button class="danger" onclick="stopRemote('${a.id}')">Stop</button>` : ''}
+    <button onclick="if(confirm('Delete alarm?')) api('/api/alarms/delete', {id:'${a.id}'}).then(poll)">Delete</button></li>`).join('') || '<li>None yet</li>';
+}
+
+async function poll() {
+  try { state = await api('/api/state'); } catch { return; }
+  render();
+  const mine = state.alarms.find((a) => a.ringing && a.member === localStorage.me);
+  ringingId = mine && mine.id;
+  $('ring').style.display = mine ? 'flex' : 'none';
+  if (mine) ringLabel.textContent = mine.label || `${mine.member} — ${mine.time}`;
+  siren(!!mine);
+}
+
+function member(name, remove) { api('/api/members', { name, remove }).then(() => { newMember.value = ''; poll(); }).catch((e) => alert(e.message)); }
+
+function addAlarm() {
+  const days = [...document.querySelectorAll('#days input:checked')].map((c) => +c.value);
+  api('/api/alarms', { member: $('for').value, time: time.value, label: label.value, days }).then(() => { label.value = ''; poll(); }).catch((e) => alert(e.message));
+}
+
+async function stopMine() {
+  try { await api('/api/dismiss', { id: ringingId, password: ringPw.value }); ringPw.value = ''; ringErr.textContent = ''; poll(); }
+  catch (e) { ringErr.textContent = e.message; ringPw.value = ''; }
+}
+
+function stopRemote(id) {
+  const password = prompt('Password to stop this alarm');
+  if (password !== null) api('/api/dismiss', { id, password }).then(poll).catch((e) => alert(e.message));
+}
+
+// Harsh dual siren: square + sawtooth sweeping against each other. It runs silently from arming
+// so the browser treats the page as "playing audio" and is less likely to put it to sleep.
+function arm() {
+  if (audio) return;
+  const ctx = new AudioContext();
+  const master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
+  const shaper = ctx.createWaveShaper(); // distortion makes it nastier
+  shaper.curve = Float32Array.from({ length: 256 }, (_, i) => Math.tanh(((i / 128) - 1) * 20));
+  shaper.connect(master);
+  for (const [type, base, depth, rate] of [['square', 1100, 600, 3], ['sawtooth', 900, 500, 7.3]]) {
+    const osc = ctx.createOscillator(); osc.type = type; osc.frequency.value = base;
+    const lfo = ctx.createOscillator(); lfo.type = 'square'; lfo.frequency.value = rate;
+    const lfoGain = ctx.createGain(); lfoGain.gain.value = depth;
+    lfo.connect(lfoGain).connect(osc.frequency); osc.connect(shaper); osc.start(); lfo.start();
+  }
+  audio = { ctx, master };
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
+  armed.textContent = '✔ Armed as ' + (localStorage.me || me.value);
+  localStorage.me = localStorage.me || me.value;
+}
+
+function siren(on) {
+  if (!audio) return;
+  audio.ctx.resume();
+  audio.master.gain.value = on ? 1 : 0;
+  if (on && navigator.vibrate) navigator.vibrate([1000, 200, 1000, 200, 1000]);
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && audio && navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {}); });
+setInterval(() => localStorage.token && poll(), 3000);
+show();
+</script>
+</body>
+</html>
