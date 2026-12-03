@@ -34,8 +34,10 @@
 <div id="app" class="hidden">
   <section>
     <label>This device belongs to <select id="me" onchange="localStorage.me = this.value"></select></label><br>
-    <button onclick="arm()">Arm this device</button> <span id="armed"></span>
-    <p><small>Arm once after opening. Keep this page open, the phone plugged in and the volume up.</small></p>
+    <div id="armBox">
+      <button onclick="arm()">Arm this device</button> <span id="armed"></span>
+      <p><small>Arm once after opening. Keep this page open, the phone plugged in and the volume up.</small></p>
+    </div>
   </section>
 
   <section>
@@ -43,6 +45,7 @@
     <label>For <select id="for"></select></label>
     <label>at <input id="time" type="time"></label><br>
     <input id="label" placeholder="Label (optional)" maxlength="60">
+    <label>Sound <select id="sound"></select></label>
     <div class="days" id="days"></div>
     <small>No days ticked = rings once.</small><br>
     <button onclick="addAlarm()">Add alarm</button>
@@ -84,7 +87,11 @@ async function api(path, body) {
 }
 
 async function login() {
-  try { localStorage.token = (await api('/api/login', { password: loginPw.value })).token; loginPw.value = ''; show(); }
+  try {
+    localStorage.token = (await api('/api/login', { password: loginPw.value })).token;
+    if (window.Android) Android.setPassword(loginPw.value); // lets the app check the password if the server is unreachable
+    loginPw.value = ''; show();
+  }
   catch (e) { loginErr.textContent = e.message; }
 }
 
@@ -92,6 +99,7 @@ function show() {
   const ok = !!localStorage.token;
   $('login').classList.toggle('hidden', ok);
   $('app').classList.toggle('hidden', !ok);
+  armBox.hidden = !!window.Android; // the Android app rings natively
   if (ok) poll();
 }
 
@@ -101,9 +109,11 @@ function render() {
   const opts = state.members.map((m) => `<option>${esc(m)}</option>`).join('');
   if (opts !== render.opts) for (const sel of [me, $('for')]) { render.opts = opts; const v = sel === me ? localStorage.me : sel.value; sel.innerHTML = opts; if (v) sel.value = v; }
   if (!state.members.includes(localStorage.me) && me.value) localStorage.me = me.value;
+  const sounds = '<option value="">Built-in siren</option>' + state.sounds.map((s) => `<option>${esc(s)}</option>`).join('');
+  if (sounds !== render.sounds) { render.sounds = sound.innerHTML = sounds; }
   members.innerHTML = state.members.map((m) => `<li>${esc(m)} <button class="danger" data-m="${esc(m)}" onclick="if(confirm('Remove this person and their alarms?')) member(this.dataset.m, true)">Remove</button></li>`).join('');
   alarms.innerHTML = state.alarms.map((a) => `<li class="${a.ringing ? 'ringing' : ''}">
-    <b>${esc(a.member)}</b> ${a.time} ${a.days.length ? a.days.map((d) => DAYS[d]).join(' ') : '(once)'} ${esc(a.label)}
+    <b>${esc(a.member)}</b> ${a.time} ${a.days.length ? a.days.map((d) => DAYS[d]).join(' ') : '(once)'} ${esc(a.label)} <small>${esc(a.sound || 'siren')}</small>
     ${a.ringing ? '🔔 RINGING' : a.enabled ? '' : '(done)'}
     ${a.ringing ? `<button class="danger" onclick="stopRemote('${a.id}')">Stop</button>` : ''}
     <button onclick="if(confirm('Delete alarm?')) api('/api/alarms/delete', {id:'${a.id}'}).then(poll)">Delete</button></li>`).join('') || '<li>None yet</li>';
@@ -112,18 +122,19 @@ function render() {
 async function poll() {
   try { state = await api('/api/state'); } catch { return; }
   render();
+  if (window.Android) return Android.setConfig(localStorage.token || '', localStorage.me || '');
   const mine = state.alarms.find((a) => a.ringing && a.member === localStorage.me);
   ringingId = mine && mine.id;
   $('ring').style.display = mine ? 'flex' : 'none';
   if (mine) ringLabel.textContent = mine.label || `${mine.member} — ${mine.time}`;
-  siren(!!mine);
+  siren(!!mine, mine && mine.sound);
 }
 
 function member(name, remove) { api('/api/members', { name, remove }).then(() => { newMember.value = ''; poll(); }).catch((e) => alert(e.message)); }
 
 function addAlarm() {
   const days = [...document.querySelectorAll('#days input:checked')].map((c) => +c.value);
-  api('/api/alarms', { member: $('for').value, time: time.value, label: label.value, days }).then(() => { label.value = ''; poll(); }).catch((e) => alert(e.message));
+  api('/api/alarms', { member: $('for').value, time: time.value, label: label.value, sound: sound.value, days }).then(() => { label.value = ''; poll(); }).catch((e) => alert(e.message));
 }
 
 async function stopMine() {
@@ -157,10 +168,19 @@ function arm() {
   localStorage.me = localStorage.me || me.value;
 }
 
-function siren(on) {
+let fileSrc = null; // looping sound file, if the alarm uses one
+function siren(on, file) {
   if (!audio) return;
   audio.ctx.resume();
-  audio.master.gain.value = on ? 1 : 0;
+  if (on && file && !fileSrc) {
+    const src = fileSrc = audio.ctx.createBufferSource();
+    src.loop = true; src.connect(audio.ctx.destination);
+    fetch('/sounds/' + encodeURIComponent(file)).then((r) => r.arrayBuffer()).then((b) => audio.ctx.decodeAudioData(b))
+      .then((buf) => { if (fileSrc === src) { src.buffer = buf; src.start(); } })
+      .catch(() => { src.failed = true; }); // falls back to the siren
+  }
+  if (!(on && file) && fileSrc) { try { fileSrc.stop(); } catch {} fileSrc = null; }
+  audio.master.gain.value = on && (!file || (fileSrc && fileSrc.failed)) ? 1 : 0;
   if (on && navigator.vibrate) navigator.vibrate([1000, 200, 1000, 200, 1000]);
 }
 

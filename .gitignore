@@ -1,0 +1,9 @@
+# Holds the password hash and login tokens: never commit
+data.json
+# The app signing key: keep it private, back it up
+signing/
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
